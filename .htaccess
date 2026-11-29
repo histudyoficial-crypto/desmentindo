@@ -10,3 +10,8 @@
     Header set Cache-Control "public, max-age=3600"
   </FilesMatch>
 </IfModule>
+
+# Código do Publisher (automation/) não faz parte do site: não é servido, nem as cópias já existentes no servidor.
+<IfModule mod_alias.c>
+  RedirectMatch 404 ^/automation(/|$)
+</IfModule>
