@@ -58,6 +58,7 @@ jobs:
             command-center/**
             CLAUDE.md
             public-ui/**
+            automation/**
 
       # Verificação PÓS-DEPLOY: a produção serve exatamente o que este commit gera (UI v5, assets, dados, edição,
       # política de cache). Divergência = workflow vermelho (P0 visível), nunca "200 OK" silencioso.
