@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Publicação de desmentindo.com.br pelo custodiante, sem GitHub Actions.
+# Adaptação do canal homologado pela FactoryOS (histudy_site tools/publicar-custodiante, NPI-001):
+# conferir → backup → enviar (sem exclusão) → readback byte a byte → rollback. Ver operations/custodiante/README.md.
+#
+# Roda da raiz de um clone LIMPO deste repositório, na main, com lftp, git e node 20+.
+# A senha do FTP é pedida pelo lftp (interativa): nunca vai para argumento, arquivo, histórico, chat, Monday ou Vault.
+#
+#   FTP_HOST=… FTP_USER=… FTP_PROTOCOL=ftps|ftp   (conta existente do custodiante; nenhuma credencial nova)
+#   FTP_SERVER_DIR=/public_html/                  produção; ou /public_html/_homolog-AAAAMMDD/ (subpasta isolada)
+#   DECISION_REF="…"                              referência da autorização (obrigatória para enviar, remover e rollback)
+#
+#   bash operations/custodiante/publicar-custodiante conferir                    # main limpo; gera o pacote (mesmo build do deploy-locaweb.yml, sem automation/)
+#   bash operations/custodiante/publicar-custodiante backup                      # cópia do que está no FTP_SERVER_DIR + manifesto
+#   bash operations/custodiante/publicar-custodiante enviar             BACKUP   # envia o pacote conferido (sem exclusão); grava novos.txt
+#   bash operations/custodiante/publicar-custodiante readback           BACKUP   # arquivos byte a byte por HTTP (+ verify-production na raiz)
+#   bash operations/custodiante/publicar-custodiante remover-automation BACKUP   # só na raiz: remove do servidor as cópias de automation/ e prova 404
+#   bash operations/custodiante/publicar-custodiante rollback           BACKUP   # restaura o backup, remove os arquivos novos, readback do backup
+set -euo pipefail
+STEP="${1:?uso: publicar-custodiante conferir|backup|enviar|readback|remover-automation|rollback [BACKUP]}"
+stop() { echo "PARAR: $*" >&2; exit 2; }
+[[ -f public-ui/build-root.mjs && -f index.html && -f .htaccess ]] || stop "rode na raiz do clone do desmentindo"
+case "$(git remote get-url origin)" in *histudyoficial-crypto/desmentindo|*histudyoficial-crypto/desmentindo.git) ;; *) stop "origin não é histudyoficial-crypto/desmentindo";; esac
+REPO=$(pwd -P)
+BK_ROOT="$HOME/desmentindo-backup"
+FTP_SITE_ROOT="${FTP_SITE_ROOT:-/public_html/}"
+SITE_URL=https://desmentindo.com.br
+TESTE="${DESMENTINDO_CUSTODIANTE_TESTE:-0}"   # 1 só no ensaio local (operations/custodiante/test_publicar_custodiante.sh)
+if [[ "$TESTE" == 1 ]]; then SITE_URL="${SITE_URL_TESTE:?}"; fi
+# Mesmas exclusões do deploy-locaweb.yml + automation/ (código do Publisher não é site; PR #153).
+EXCLUIR=(.git .github .gitignore .gitattributes README.md CLAUDE.md control operations reports command-center public-ui automation)
+
+if command -v sha256sum >/dev/null; then SHACMD=(sha256sum); else SHACMD=(shasum -a 256); fi
+manifesto() { ( cd "$1" && find . -type f -print0 | sort -z | xargs -0 -r "${SHACMD[@]}" ); }
+subpasta() {  # caminho público relativo de FTP_SERVER_DIR ('' = raiz do site)
+  [[ "$FTP_SERVER_DIR" == "$FTP_SITE_ROOT"* ]] || stop "FTP_SERVER_DIR fora de $FTP_SITE_ROOT"
+  local s="${FTP_SERVER_DIR#"$FTP_SITE_ROOT"}"; s="${s%/}"
+  [[ -z "$s" || "$s" =~ ^_homolog-[A-Za-z0-9-]+$ ]] || stop "subpasta permitida só no formato _homolog-<id>"
+  echo "$s"
+}
+base_url() { local s; s=$(subpasta); [[ -z "$s" ]] && echo "$SITE_URL" || echo "$SITE_URL/$s"; }
+lftp_cmd() {   # $1 = comandos lftp; senha pedida pelo lftp
+  : "${FTP_HOST:?}" "${FTP_SERVER_DIR:?}" "${FTP_PROTOCOL:?}"
+  [[ "$FTP_SERVER_DIR" == */ ]] || stop "FTP_SERVER_DIR precisa terminar com /"
+  local tls
+  case "$FTP_PROTOCOL" in
+    ftp)  tls="set ftp:ssl-allow no"; echo "AVISO: FTP sem TLS (exceção NPI-EXC-LOCAWEB-FTP-20261126, só arquivos estáticos): prefira ftps." >&2 ;;
+    ftps) tls="set ftp:ssl-force true; set ftp:ssl-protect-data true; set ssl:verify-certificate yes" ;;
+    *) stop "FTP_PROTOCOL deve ser ftps ou ftp";;
+  esac
+  if [[ "$TESTE" == 1 ]]; then lftp -p "${FTP_PORT_TESTE:?}" "$FTP_HOST" -e "$tls; set cmd:fail-exit yes; set ftp:list-options -a; set net:max-retries 2; $1; bye"   # ensaio: credencial do ~/.netrc do teste
+  else : "${FTP_USER:?}"; lftp -u "$FTP_USER" "$FTP_HOST" -e "$tls; set cmd:fail-exit yes; set ftp:list-options -a; set net:max-retries 2; $1; bye"; fi
+}
+precisa_bk() { B="${1:?pasta do backup}"; [[ -f "$B/manifesto-remoto.sha256" && -d "$B/remoto" && -f "$B/destino.txt" ]] || stop "backup inválido: $B"; grep -qx "dir=$FTP_SERVER_DIR" "$B/destino.txt" || stop "backup de outro destino ($(cat "$B/destino.txt"))"; }
+precisa_autorizacao() { [[ -n "${DECISION_REF:-}" ]] || stop "DECISION_REF ausente: quem autorizou esta publicação?"; }
+na_main_limpo() {
+  if [[ "$TESTE" != 1 ]]; then git fetch -q origin main; [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]] || stop "HEAD diferente de origin/main"; fi
+  [[ -z "$(git status --porcelain --untracked-files=all)" ]] || stop "clone com alterações locais"
+}
+pacote_conferido() {
+  P="$BK_ROOT/pacote-$(git rev-parse HEAD)"
+  [[ "$(git rev-parse HEAD)" == "$(cat "$BK_ROOT/CONFERIDO" 2>/dev/null)" && -d "$P/pacote" ]] || stop "HEAD não é o commit validado por conferir: rodar conferir de novo"
+  [[ "$(manifesto "$P/pacote")" == "$(cat "$P/pacote.sha256")" ]] || stop "pacote alterado depois de conferir"
+}
+
+case "$STEP" in
+conferir)
+  na_main_limpo
+  mkdir -p "$BK_ROOT"; chmod 700 "$BK_ROOT"
+  P="$BK_ROOT/pacote-$(git rev-parse HEAD)"; rm -rf "$P"; mkdir -m 700 "$P"
+  git worktree prune
+  git worktree add -q --detach "$P/build" HEAD   # build fora do clone: o index.html do repo não é tocado
+  trap 'git -C "$REPO" worktree remove --force "$P/build" 2>/dev/null || true' EXIT
+  ( cd "$P/build" && node public-ui/build-public-data.mjs >/dev/null && node public-ui/build-v5-data.mjs >/dev/null && node public-ui/build-root.mjs >/dev/null ) || stop "build falhou"
+  ex=(); for e in "${EXCLUIR[@]}"; do ex+=(--exclude="./$e"); done
+  mkdir "$P/pacote"; ( cd "$P/build" && tar -cf - "${ex[@]}" --exclude='./.git' . ) | ( cd "$P/pacote" && tar -xf - )
+  [[ -z "$(find "$P/pacote" -name '*.py' -print -quit)" ]] || stop "pacote contém .py"
+  [[ ! -e "$P/pacote/automation" ]] || stop "pacote contém automation/"
+  grep -q 'desmentindo-ui' "$P/pacote/index.html" || stop "raiz gerada sem marcador desmentindo-ui"
+  [[ -f "$P/pacote/.htaccess" ]] || stop "pacote sem .htaccess"
+  manifesto "$P/pacote" >"$P/pacote.sha256"
+  git rev-parse HEAD >"$BK_ROOT/CONFERIDO"
+  echo "conferido: $(git rev-parse HEAD) — pacote $P/pacote ($(wc -l <"$P/pacote.sha256") arquivos, sem automation/ e sem .py)"
+  ;;
+backup)
+  mkdir -p "$BK_ROOT"; chmod 700 "$BK_ROOT"; subpasta >/dev/null
+  B="$BK_ROOT/$(date -u +%Y%m%dT%H%M%SZ)"; mkdir -m 700 "$B" "$B/remoto"
+  if [[ -n "$(subpasta)" ]]; then lftp_cmd "mkdir -p -f $FTP_SERVER_DIR; mirror --verbose $FTP_SERVER_DIR $B/remoto"   # subpasta de homologação: pode nascer vazia
+  else lftp_cmd "mirror --verbose $FTP_SERVER_DIR $B/remoto"; [[ -f "$B/remoto/.htaccess" ]] || stop "backup da raiz sem .htaccess (servidor não listou dotfiles?): não seguir"; fi
+  manifesto "$B/remoto" >"$B/manifesto-remoto.sha256"
+  echo "dir=$FTP_SERVER_DIR" >"$B/destino.txt"
+  echo "$B" >"$BK_ROOT/ULTIMO"
+  echo "backup: $B ($(wc -l <"$B/manifesto-remoto.sha256") arquivos)"
+  ;;
+enviar)
+  precisa_bk "${2:-}"; precisa_autorizacao; na_main_limpo; pacote_conferido
+  ( cd "$P/pacote" && find . -type f | sort ) | sed 's#^\./##' >"$B/pacote.lst"
+  ( cd "$B/remoto" && find . -type f | sort ) | sed 's#^\./##' >"$B/remoto.lst"
+  comm -23 "$B/pacote.lst" "$B/remoto.lst" >"$B/novos.txt"
+  { echo "commit=$(git rev-parse HEAD)"; echo "decision_ref=$DECISION_REF"; echo "destino=$FTP_SERVER_DIR"; echo "em=$(date -u +%FT%TZ)"; } >"$B/envio.txt"
+  echo "arquivos novos (removidos num rollback): $(wc -l <"$B/novos.txt")"
+  lftp_cmd "mirror -R --verbose --no-perms $P/pacote/ $FTP_SERVER_DIR"
+  ;;
+readback)
+  precisa_bk "${2:-}"; falhas=0; na_main_limpo; pacote_conferido
+  [[ -f "$B/envio.txt" ]] || stop "envio.txt ausente: o envio não foi feito por este script"
+  grep -qx "commit=$(git rev-parse HEAD)" "$B/envio.txt" || stop "HEAD difere do commit enviado ($(grep '^commit=' "$B/envio.txt"))"
+  node operations/custodiante/readback_custodiante.mjs --dir "$P/pacote" --base "$(base_url)" --json "$B/readback.json" || falhas=$((falhas+1))
+  if [[ -z "$(subpasta)" && "$TESTE" != 1 ]]; then
+    # Raiz: verificação pós-deploy oficial do repositório (conteúdo, edição, cache, ids internos, eleições, favicon).
+    node public-ui/verify-production.mjs --retries 4 >"$B/verify-production.json" || falhas=$((falhas+1))
+    while IFS= read -r f; do c=$(curl -s -m 20 -o /dev/null -w '%{http_code}' "$SITE_URL/$f" || echo 000)
+      [[ "$c" == 404 || "$c" == 403 ]] || { echo "FALHA automation ainda servido ($c): $f"; falhas=$((falhas+1)); }
+    done < <(cd "$B/remoto" && find automation -type f 2>/dev/null | sort)
+  fi
+  [[ $falhas -eq 0 ]] || stop "$falhas falha(s) no readback: avaliar rollback"
+  echo "readback OK: commit $(git rev-parse HEAD) em $(base_url) (relatório $B/readback.json)"
+  ;;
+remover-automation)
+  precisa_bk "${2:-}"; precisa_autorizacao
+  [[ -z "$(subpasta)" ]] || stop "remover-automation só se aplica à raiz do site"
+  ( cd "$B/remoto" && find automation -type f 2>/dev/null | sort ) >"$B/automation-remover.txt"
+  [[ -s "$B/automation-remover.txt" ]] || { echo "nada a remover: o backup não tem automation/"; exit 0; }
+  echo "Serão removidos do servidor (cópia preservada em $B/remoto/automation):"; cat "$B/automation-remover.txt"
+  read -r -p "Confirmar remoção (digite REMOVER): " ok; [[ "$ok" == REMOVER ]] || stop "remoção não confirmada"
+  cmds=""; while IFS= read -r f; do [[ "$f" =~ ^automation/[A-Za-z0-9._/-]+$ && "$f" != *..* ]] || stop "nome inesperado: $f"; cmds+="rm ${FTP_SERVER_DIR}${f}; "; done <"$B/automation-remover.txt"
+  lftp_cmd "$cmds"
+  { echo "decision_ref=$DECISION_REF"; echo "em=$(date -u +%FT%TZ)"; } >"$B/automation-removido.txt"
+  sobrou=0; while IFS= read -r f; do c=$(curl -s -m 20 -o /dev/null -w '%{http_code}' "$SITE_URL/$f" || echo 000)
+    [[ "$c" == 404 || "$c" == 403 ]] && echo "PASS  $f → $c" || { echo "AINDA SERVIDO ($c): $f"; sobrou=$((sobrou+1)); }; done <"$B/automation-remover.txt"
+  [[ $sobrou -eq 0 ]] || stop "$sobrou arquivo(s) de automation/ ainda servido(s)"
+  echo "automation/ removido do servidor: $(wc -l <"$B/automation-remover.txt") arquivo(s), todos 404/403"
+  ;;
+rollback)
+  precisa_bk "${2:-}"; precisa_autorizacao
+  [[ -f "$B/novos.txt" || -f "$B/automation-removido.txt" ]] || stop "nada a desfazer: nem envio nem remoção feitos por este script"
+  lftp_cmd "mirror -R --verbose --no-perms $B/remoto/ $FTP_SERVER_DIR"
+  if [[ -s "$B/novos.txt" ]]; then
+    echo "Serão removidos do servidor os arquivos criados pelo envio:"; cat "$B/novos.txt"
+    read -r -p "Confirmar remoção (digite REMOVER): " ok; [[ "$ok" == REMOVER ]] || stop "remoção não confirmada"
+    cmds=""; while IFS= read -r f; do [[ "$f" =~ ^[A-Za-z0-9._/-]+$ && "$f" != *..* ]] || stop "nome inesperado: $f"; cmds+="rm ${FTP_SERVER_DIR}${f}; "; done <"$B/novos.txt"
+    lftp_cmd "$cmds"
+  fi
+  node operations/custodiante/readback_custodiante.mjs --dir "$B/remoto" --base "$(base_url)" --json "$B/readback-rollback.json" || stop "readback do backup falhou"
+  echo "rollback concluído: $(base_url) igual ao backup $B"
+  ;;
+*) stop "passo desconhecido: $STEP" ;;
+esac
